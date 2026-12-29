@@ -304,6 +304,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         // the draft model lies next to the model: dflash-*.gguf or *-dflash.gguf
         let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("dflash-") || n.ends_with("-dflash.gguf"), muse::draft::Draft::fits)) };
         drafts.extend(file.clone());
+        if let Some(f) = file.as_ref().filter(|f| f.is_file()) { gguf::read_ahead(f.clone(), &g.dir); }
         let m = muse::model::Model::load(&g, 16)?;
         let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, 16)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);

@@ -126,9 +126,31 @@ impl Rd<'_> {
 
 /// One GGUF v3 file only, without the other parts of a split model: the file, its metadata, its tensors.
 fn open_one(path: &Path) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> { open_part(path, None) }
+/// Opens the files of Muse Glimmer, and of its draft model, for reads through the system's file cache: the model lies in VRAM as a whole, its
+/// files are only read at the start, from their beginning to their end, and the next start then finds them in RAM, which matters on hard
+/// disks. For that every opening of them has to be of this kind: Windows drops a file from its cache when somebody opens it for unbuffered
+/// reads. None for other models, for files that do not fit into the free RAM with 3 GiB to spare, and with PYROCLAST_FILE_CACHE=0.
+fn open_cached(path: &Path) -> Option<File> {
+    if std::env::var("PYROCLAST_FILE_CACHE").is_ok_and(|v| v == "0") { return None; }
+    let f = File::open(path).ok()?;
+    let mut start = [0u8; 128];
+    if pread(&f, &mut start, 0).ok()? < 128 || &start[..4] != b"GGUF" || ![&b"muse-glimmer"[..], b"dflash"].iter().any(|name| start.windows(name.len()).any(|w| w == *name)) { return None; }
+    (f.metadata().ok()?.len() + (3 << 30) <= crate::win::free_ram()? as u64).then_some(f)
+}
+fn open_model(path: &Path) -> std::io::Result<File> { open_cached(path).map_or_else(|| open_raw(path), Ok) }
+/// Reads a file that `open_cached` takes into the cache, ahead of whoever wants it: while the model comes from another drive.
+pub fn read_ahead(path: PathBuf, beside: &Path) {
+    let drive = |p: &Path| std::fs::canonicalize(p).ok()?.components().next().map(|c| c.as_os_str().to_os_string());
+    if !cfg!(windows) || drive(&path) == drive(beside) { return; }
+    std::thread::spawn(move || {
+        let Some(f) = open_cached(&path) else { return };
+        let (mut buf, mut at) = (vec![0u8; 4 << 20], 0);
+        while let Ok(n) = pread(&f, &mut buf, at) { if n == 0 { break; } at += n as u64; }
+    });
+}
 /// The same for a file of which only the beginning is there. `whole`: the size it has when it is complete.
 fn open_part(path: &Path, whole: Option<u64>) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> {
-    let f = open_raw(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let f = open_model(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let size = match whole { Some(n) => n, None => f.metadata().map_err(|e| e.to_string())?.len() };
     let mut r = Rd::new(&f);
     if r.bytes(4)? != b"GGUF" || r.u32()? != 3 { return Err(format!("{}: not a GGUF v3 file", path.display())); }
@@ -178,7 +200,7 @@ fn ple_only(path: &Path) -> bool {
     if shard_key(path).is_some() { return false; }
     // how many tensors there are is at the very beginning; only a file with one is worth reading
     let one = |f: File| { let mut r = Rd::new(&f); Ok::<bool, String>(r.bytes(4)? == b"GGUF" && r.u32()? == 3 && r.u64()? == 1) };
-    open_raw(path).is_ok_and(|f| one(f).unwrap_or(false)) && open_one(path).is_ok_and(|(_, _, t)| t[0].name == "per_layer_token_embd.weight")
+    open_model(path).is_ok_and(|f| one(f).unwrap_or(false)) && open_one(path).is_ok_and(|(_, _, t)| t[0].name == "per_layer_token_embd.weight")
 }
 
 /// The formats of n-gram tables that some kind of model can use.

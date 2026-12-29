@@ -5,7 +5,7 @@
 // file are only put in another order.
 use super::mixed;
 use crate::gguf::{Aligned, Gguf, Value, BF16, Q4_0, Q4_K, Q6_K, Q8_0};
-use crate::hip::{self, Ptr, Stream};
+use crate::hip::{self, Event, Ptr, Stream};
 use crate::mem;
 use crate::qwen4::kq;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -166,6 +166,22 @@ fn arrange(g: &Gguf, j: &Job, bufs: &mut [Aligned], stage: *mut u8) -> Result<()
     }
     Ok(())
 }
+/// A thread's way to the card: while one half of `stage` is copied there, the next job is put in order in the other.
+struct Desk { s: Stream, stage: *mut u8, copied: [Event; 2], turn: usize }
+impl Desk {
+    fn new() -> Desk { Desk { s: Stream::new(), stage: hip::host_alloc(STAGE, false), copied: [Event::new(), Event::new()], turn: 0 } }
+    fn run(&mut self, g: &Gguf, j: &Job, bufs: &mut [Aligned]) -> Result<(), String> {
+        let half = self.turn;
+        assert!(Mat::size(j.to.ty, j.to.mix, (j.t1 - j.t0) * 128 * j.to.k) <= STAGE / 2, "a piece of a matrix is larger than its place");
+        self.copied[half].wait(); // returns at once the first time
+        run(g, j, bufs, unsafe { self.stage.add(half * STAGE / 2) }, &self.s)?;
+        self.s.record(self.copied[half]);
+        self.turn = 1 - half;
+        Ok(())
+    }
+    fn close(self) { self.s.sync(); for e in self.copied { e.free(); } hip::host_free(self.stage); }
+}
+/// Queues the copies; `stage` may be used again after them.
 fn run(g: &Gguf, j: &Job, bufs: &mut [Aligned], stage: *mut u8, s: &Stream) -> Result<(), String> {
     arrange(g, j, bufs, stage)?;
     let (k, all, first, n) = (j.to.k, j.to.n * j.to.k, j.t0 * 128 * j.to.k, (j.t1 - j.t0) * 128 * j.to.k);
@@ -183,7 +199,6 @@ fn run(g: &Gguf, j: &Job, bufs: &mut [Aligned], stage: *mut u8, s: &Stream) -> R
         if j.to.ty == Q6_K { parts.push((kq::ext_at(all), 4)); }
         for (i, (at, per)) in parts.into_iter().enumerate() { s.copy_h2d(j.to.w + (at + first / per) as Ptr, from[i], n / per); }
     }
-    s.sync();
     Ok(())
 }
 
@@ -194,10 +209,10 @@ pub fn run_jobs(g: &Gguf, mut jobs: Vec<Job>, threads: usize) -> Result<(), Stri
     std::thread::scope(|sc| for _ in 0..threads {
         sc.spawn(|| {
             hip::bind_thread();
-            let (s, stage) = (Stream::new(), hip::host_alloc(STAGE, false));
+            let mut desk = Desk::new();
             let mut bufs: Vec<Aligned> = (0..4).map(|_| Aligned::new()).collect();
-            while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) { if let Err(e) = run(g, j, &mut bufs, stage, &s) { *err.lock().unwrap() = Some(e); break; } }
-            hip::host_free(stage);
+            while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) { if let Err(e) = desk.run(g, j, &mut bufs) { *err.lock().unwrap() = Some(e); break; } }
+            desk.close();
         });
     });
     err.into_inner().unwrap().map_or(Ok(()), Err)
@@ -258,19 +273,18 @@ impl Model {
         std::thread::scope(|sc| for _ in 0..threads {
             sc.spawn(|| {
                 hip::bind_thread();
-                let s = Stream::new();
-                let stage = hip::host_alloc(STAGE, false);
+                let mut desk = Desk::new();
                 let mut bufs: Vec<Aligned> = (0..4).map(|_| Aligned::new()).collect();
                 loop {
                     let i = next.fetch_add(1, Relaxed);
-                    let r = if let Some(j) = jobs.get(i) { run(g, j, &mut bufs, stage, &s) } else {
+                    let r = if let Some(j) = jobs.get(i) { desk.run(g, j, &mut bufs) } else {
                         let from = (i - jobs.len()) * ROWS;
                         if from >= VOCAB || err.lock().unwrap().is_some() { break; }
                         g.read(t, from * H, ROWS.min(VOCAB - from) * H, &mut bufs[0]).map(|d| unsafe { if table_mix { mixed::words(t.ty, d, from, VOCAB, H, to as *mut u8) } else { std::ptr::copy_nonoverlapping(d.as_ptr(), (to as *mut u8).add(t.bytes_of(from * H)), d.len()) } })
                     };
                     if let Err(e) = r { *err.lock().unwrap() = Some(e); break; }
                 }
-                hip::host_free(stage);
+                desk.close();
             });
         });
         if let Some(e) = err.into_inner().unwrap() { return Err(e); }
